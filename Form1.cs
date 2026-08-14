@@ -72,7 +72,7 @@ namespace ImpinjR700
         private const int UiGroupPadding = 12;
         private const int UiGroupSpacing = 8;
         private const int UiSectionSpacing = 12;
-        private const int UiHeaderGroupHeight = 260;
+        private const int UiHeaderGroupHeight = 310;
         private const int UiActionButtonWidth = 128;
         private const int UiNumericInputWidth = 72;
         private const int FullscreenSplitPlotHeight = 300;
@@ -138,7 +138,9 @@ namespace ImpinjR700
         private readonly CheckBox _checkSoundAlert = new();
         private readonly CheckBox _checkSplitPlotByEpc = new();
         private readonly Button _buttonPauseReading = new();
+        private readonly Button _buttonGestureExperiment = new();
         private readonly Button _buttonStatisticsWindow = new();
+        private GestureExperimentForm? _gestureExperimentForm;
         private readonly Panel _panelSplitRssiPlots = new();
         private readonly Panel _panelSplitPhasePlots = new();
         private readonly Dictionary<string, ScottPlot.WinForms.FormsPlot> _splitRssiPlotsByEpc = new(StringComparer.Ordinal);
@@ -492,6 +494,8 @@ namespace ImpinjR700
             _buttonPauseReading.Text = "暂停读取";
             _buttonPauseReading.Enabled = false;
             _buttonPauseReading.UseVisualStyleBackColor = true;
+            _buttonGestureExperiment.Text = "手势实验";
+            _buttonGestureExperiment.UseVisualStyleBackColor = true;
             _buttonStatisticsWindow.Text = "统计窗口";
             _buttonStatisticsWindow.UseVisualStyleBackColor = true;
 
@@ -533,6 +537,7 @@ namespace ImpinjR700
             buttonTimedRead.Click += (_, _) => StartReading(true);
             buttonStop.Click += (_, _) => StopReading();
             _buttonPauseReading.Click += (_, _) => PauseReading();
+            _buttonGestureExperiment.Click += (_, _) => OpenGestureExperiment();
             _buttonStatisticsWindow.Click += (_, _) => ShowStatisticsWindow();
             buttonTestSignal.Click += (_, _) => ToggleSignalTest();
             buttonAntennaConfig.Click += (_, _) => ShowAntennaConfigurationDialog();
@@ -554,6 +559,11 @@ namespace ImpinjR700
                 _buttonPauseReading.Font = _uiBodyFont;
                 _buttonPauseReading.Height = UiButtonHeight;
                 groupControl.Controls.Add(_buttonPauseReading);
+
+                _buttonGestureExperiment.Name = "buttonGestureExperiment";
+                _buttonGestureExperiment.Font = _uiBodyFont;
+                _buttonGestureExperiment.Height = UiButtonHeight;
+                groupControl.Controls.Add(_buttonGestureExperiment);
 
                 _buttonStatisticsWindow.Name = "buttonStatisticsWindow";
                 _buttonStatisticsWindow.Font = _uiBodyFont;
@@ -601,6 +611,7 @@ namespace ImpinjR700
             RefreshSelectedPlotEpcsCache();
             FormClosing += (_, _) =>
             {
+                _gestureExperimentForm?.Close();
                 StopSignalTest(logStop: false);
                 CancelTimedRead();
                 CancelReconnect();
@@ -660,6 +671,7 @@ namespace ImpinjR700
                 _buttonPauseReading,
                 buttonStop,
                 buttonAntennaConfig,
+                _buttonGestureExperiment,
                 buttonTestSignal,
                 _buttonStatisticsWindow,
                 buttonExportCsv,
@@ -756,6 +768,7 @@ namespace ImpinjR700
             _buttonPauseReading.SetBounds(actionX, buttonTimedRead.Bottom + UiGroupSpacing, UiActionButtonWidth, UiButtonHeight);
             buttonStop.SetBounds(actionX, _buttonPauseReading.Bottom + UiGroupSpacing, UiActionButtonWidth, UiButtonHeight);
             buttonAntennaConfig.SetBounds(actionX, buttonStop.Bottom + UiGroupSpacing, UiActionButtonWidth, UiButtonHeight);
+            _buttonGestureExperiment.SetBounds(actionX, buttonAntennaConfig.Bottom + UiGroupSpacing, UiActionButtonWidth, UiButtonHeight);
 
             var antennaLabelTop = numericTimedReadDuration.Bottom + UiSectionSpacing;
             labelAntennaSelection.Location = new Point(contentLeft, antennaLabelTop);
@@ -1036,6 +1049,57 @@ namespace ImpinjR700
         private ImpinjReader? GetActiveReader()
         {
             return _isReaderConnected ? _reader : null;
+        }
+
+        /// <summary>
+        /// 打开手势实验窗口。实验窗口与主窗口共用同一个读写器连接和标签上报流。
+        /// </summary>
+        private void OpenGestureExperiment()
+        {
+            if (_gestureExperimentForm == null || _gestureExperimentForm.IsDisposed)
+            {
+                _gestureExperimentForm = new GestureExperimentForm(
+                    () => HasActiveReader(),
+                    EnsureReadingForGestureExperiment,
+                    GetLiveTagStatusSnapshot,
+                    AppendLog);
+                _gestureExperimentForm.FormClosed += (_, _) => _gestureExperimentForm = null;
+            }
+
+            _gestureExperimentForm.Show(this);
+            _gestureExperimentForm.BringToFront();
+        }
+
+        private bool EnsureReadingForGestureExperiment()
+        {
+            if (!HasActiveReader())
+            {
+                return false;
+            }
+
+            if (!_isReading)
+            {
+                StartReading(false);
+            }
+
+            return _isReading;
+        }
+
+        private IReadOnlyDictionary<string, LiveTagStatus> GetLiveTagStatusSnapshot()
+        {
+            var snapshot = new Dictionary<string, LiveTagStatus>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in _tagIndex)
+            {
+                var tag = pair.Value;
+                snapshot[pair.Key] = new LiveTagStatus(
+                    pair.Key,
+                    tag.Antenna,
+                    tag.Rssi,
+                    tag.ReadCount,
+                    tag.LastSeen);
+            }
+
+            return snapshot;
         }
 
         /// <summary>
@@ -2004,6 +2068,13 @@ namespace ImpinjR700
 
             foreach (Tag tag in report)
             {
+                var timestamp = DateTime.Now;
+                var experimentForm = _gestureExperimentForm;
+                if (experimentForm != null && !experimentForm.IsDisposed)
+                {
+                    experimentForm.CaptureRawRead(timestamp, tag.Epc.ToString(), tag.PeakRssiInDbm, tag.AntennaPortNumber);
+                }
+
                 _pendingTagQueue.Enqueue(new PendingTagReportItem(
                     tag.Epc.ToString(),
                     tag.AntennaPortNumber,

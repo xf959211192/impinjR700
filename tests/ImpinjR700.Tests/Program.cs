@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Reflection;
 using ImpinjR700;
 
@@ -59,6 +60,37 @@ var baseTime = new DateTime(2026, 5, 15, 10, 0, 0, DateTimeKind.Local);
 AssertEqual("0.000", ExportRelativeTimeFormatter.FormatSeconds(baseTime, baseTime), "首条导出记录相对时间应为 0 秒");
 AssertEqual("1.250", ExportRelativeTimeFormatter.FormatSeconds(baseTime.AddMilliseconds(1250), baseTime), "相对时间应保留毫秒精度");
 AssertEqual("0.000", ExportRelativeTimeFormatter.FormatSeconds(baseTime.AddMilliseconds(-10), baseTime), "早于基准的异常时间应钳制为 0 秒");
+
+var experimentPlan = GestureExperimentPlan.Create(new Random(20260814));
+AssertEqual(180, experimentPlan.Count, "手势实验计划必须包含 180 个试次");
+for (var gesture = 0; gesture < GestureExperimentPlan.GestureCount; gesture++)
+{
+    AssertEqual(30, experimentPlan.Count(item => item.Gesture == gesture), $"手势 {gesture} 必须恰好出现 30 次");
+}
+for (var index = 2; index < experimentPlan.Count; index++)
+{
+    var repeatedThreeTimes = experimentPlan[index - 2].Gesture == experimentPlan[index - 1].Gesture &&
+                             experimentPlan[index - 1].Gesture == experimentPlan[index].Gesture;
+    AssertEqual(false, repeatedThreeTimes, "同一种手势不能连续出现超过 2 次");
+}
+
+var experimentTags = Enumerable.Range(1, 5)
+    .Select(index => new ExperimentTagDefinition($"F{index}", $"E2000000000000000000000{index}"))
+    .ToArray();
+var experiment = new GestureExperimentSession("S01", "01", experimentTags, experimentPlan);
+var experimentStart = new DateTime(2026, 8, 14, 15, 0, 0, DateTimeKind.Local);
+experiment.Begin(experimentStart);
+AssertEqual(GestureExperimentPhase.Countdown, experiment.Phase, "实验应先进入倒计时阶段");
+experiment.Advance(experimentStart.AddSeconds(3));
+AssertEqual(GestureExperimentPhase.Recording, experiment.Phase, "倒计时后应进入采集阶段");
+experiment.CaptureRawRead(experimentStart.AddSeconds(3.5), experimentTags[0].Epc, -52, 1);
+experiment.CaptureRawRead(experimentStart.AddSeconds(4.2), experimentTags[1].Epc, -48, 1);
+experiment.CaptureRawRead(experimentStart.AddSeconds(8.1), experimentTags[2].Epc, -61, 1);
+var rawReads = experiment.GetRawReadSnapshot();
+AssertEqual(2, rawReads.Count, "5 秒窗口外的读取不应写入当前试次");
+AssertEqual(false, rawReads[0].IsValidWindow, "0～1 秒稳定阶段不属于有效分析区间");
+AssertEqual(true, rawReads[1].IsValidWindow, "1～4 秒属于有效分析区间");
+AssertEqual("F2", rawReads[1].Channel, "原始记录必须保留标签通道映射");
 
 Console.WriteLine("全部测试通过。");
 
