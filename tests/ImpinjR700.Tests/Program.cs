@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Reflection;
+using System.Windows.Forms;
 using ImpinjR700;
 
 var assembly = typeof(Form1).Assembly;
@@ -91,6 +92,10 @@ AssertEqual(2, rawReads.Count, "5 秒窗口外的读取不应写入当前试次"
 AssertEqual(false, rawReads[0].IsValidWindow, "0～1 秒稳定阶段不属于有效分析区间");
 AssertEqual(true, rawReads[1].IsValidWindow, "1～4 秒属于有效分析区间");
 AssertEqual("F2", rawReads[1].Channel, "原始记录必须保留标签通道映射");
+
+var epcSelectorField = typeof(GestureExperimentForm).GetField("_epcSelectors", BindingFlags.Instance | BindingFlags.NonPublic)
+    ?? throw new InvalidOperationException("手势实验窗体缺少已读 EPC 绑定选择器。");
+AssertEqual(typeof(ComboBox[]), epcSelectorField.FieldType, "EPC 必须通过只读下拉列表绑定，而不是手动文本输入");
 
 Console.WriteLine("全部测试通过。");
 

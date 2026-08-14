@@ -22,8 +22,12 @@ namespace ImpinjR700
         private readonly TextBox _subjectIdBox = new() { Text = "S01", Width = 100 };
         private readonly TextBox _sessionIdBox = new() { Text = "01", Width = 80 };
         private readonly TextBox _outputDirectoryBox = new() { Width = 470 };
-        private readonly TextBox[] _epcBoxes = Enumerable.Range(1, 5).Select(_ => new TextBox { Width = 180 }).ToArray();
+        private readonly ComboBox[] _epcSelectors = Enumerable.Range(1, 5)
+            .Select(_ => new ComboBox { Width = 250, DropDownStyle = ComboBoxStyle.DropDownList })
+            .ToArray();
+        private readonly Button _refreshEpcButton = new() { Text = "扫描已读 EPC", AutoSize = true };
         private readonly BindingList<ExperimentTagMonitorRow> _tagRows = new();
+        private readonly HashSet<string> _discoveredEpcs = new(StringComparer.OrdinalIgnoreCase);
         private readonly DataGridView _tagGrid = new();
         private readonly Label _rfidStatusLabel = CreateValueLabel();
         private readonly Label _tagOnlineLabel = CreateValueLabel();
@@ -67,6 +71,7 @@ namespace ImpinjR700
             InitializeLayout();
             _timer.Tick += (_, _) => OnTimerTick();
             FormClosed += (_, _) => _timer.Stop();
+            _timer.Start();
             RefreshLiveStatus();
         }
 
@@ -96,7 +101,7 @@ namespace ImpinjR700
             Controls.Add(root);
 
             var setupGroup = new GroupBox { Text = "实验配置（6 类手势 × 每类 30 次，共 180 个试次）", Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(10) };
-            var setup = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 4 };
+            var setup = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 6 };
             setup.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             setup.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             setup.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -105,17 +110,20 @@ namespace ImpinjR700
             setup.Controls.Add(_subjectIdBox, 1, 0);
             setup.Controls.Add(new Label { Text = "实验编号：", AutoSize = true, Anchor = AnchorStyles.Left }, 2, 0);
             setup.Controls.Add(_sessionIdBox, 3, 0);
-            for (var index = 0; index < _epcBoxes.Length; index++)
+            for (var index = 0; index < _epcSelectors.Length; index++)
             {
                 var row = 1 + index / 2;
                 var column = index % 2 == 0 ? 0 : 2;
-                setup.Controls.Add(new Label { Text = $"F{index + 1} EPC：", AutoSize = true, Anchor = AnchorStyles.Left }, column, row);
-                setup.Controls.Add(_epcBoxes[index], column + 1, row);
+                setup.Controls.Add(new Label { Text = $"F{index + 1} 绑定 EPC：", AutoSize = true, Anchor = AnchorStyles.Left }, column, row);
+                setup.Controls.Add(_epcSelectors[index], column + 1, row);
             }
 
-            setup.Controls.Add(new Label { Text = "输出目录：", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 4);
+            setup.Controls.Add(new Label { Text = "可绑定标签：", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 4);
+            setup.SetColumnSpan(_refreshEpcButton, 3);
+            setup.Controls.Add(_refreshEpcButton, 1, 4);
+            setup.Controls.Add(new Label { Text = "输出目录：", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 5);
             setup.SetColumnSpan(_outputDirectoryBox, 3);
-            setup.Controls.Add(_outputDirectoryBox, 1, 4);
+            setup.Controls.Add(_outputDirectoryBox, 1, 5);
             setupGroup.Controls.Add(setup);
             root.Controls.Add(setupGroup, 0, 0);
 
@@ -137,7 +145,7 @@ namespace ImpinjR700
             presentation.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
             presentation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             presentation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            _phaseLabel.Text = "请填写标签 EPC 后开始实验";
+            _phaseLabel.Text = "请扫描并绑定 F1～F5 的已读 EPC 后开始实验";
             presentation.Controls.Add(_phaseLabel, 0, 0);
             presentation.SetColumnSpan(_phaseLabel, 2);
             presentation.Controls.Add(_gestureLabel, 0, 1);
@@ -157,6 +165,7 @@ namespace ImpinjR700
             buttons.Controls.AddRange(new Control[] { _startButton, _pauseButton, _invalidateButton, _recaptureButton, _endButton });
             root.Controls.Add(buttons, 0, 4);
             _startButton.Click += (_, _) => StartExperiment();
+            _refreshEpcButton.Click += (_, _) => StartEpcDiscovery();
             _pauseButton.Click += (_, _) => TogglePause();
             _invalidateButton.Click += (_, _) => InvalidateCurrentTrial();
             _recaptureButton.Click += (_, _) => RequestRecapture();
@@ -187,7 +196,7 @@ namespace ImpinjR700
 
             try
             {
-                var tags = _epcBoxes.Select((box, index) => new ExperimentTagDefinition($"F{index + 1}", box.Text)).ToArray();
+                var tags = GetConfiguredTags();
                 _session = new GestureExperimentSession(_subjectIdBox.Text, _sessionIdBox.Text, tags, GestureExperimentPlan.Create());
             }
             catch (Exception exception)
@@ -221,6 +230,26 @@ namespace ImpinjR700
             _phaseLabel.Text = "正在检查 5 个标签是否在线…";
             _instructionLabel.Text = "请保持 5 个实验标签位于读写范围内";
             _appendLog("手势实验已启动，等待 5/5 标签在线。");
+        }
+
+        private void StartEpcDiscovery()
+        {
+            if (!_isReaderConnected())
+            {
+                MessageBox.Show(this, "请先在主窗口连接 RFID 读写器。", "读写器未连接", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!_ensureReading())
+            {
+                MessageBox.Show(this, "无法启动 RFID 读取，请检查读写器和天线配置。", "无法启动读取", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            _phaseLabel.Text = "正在扫描可绑定 EPC…";
+            _instructionLabel.Text = "请将目标标签放入读写范围，再从 F1～F5 下拉列表中选择绑定";
+            _appendLog("正在扫描用于手势实验绑定的 EPC。");
+            RefreshLiveStatus();
         }
 
         private void OnTimerTick()
@@ -259,9 +288,10 @@ namespace ImpinjR700
         {
             _rfidStatusLabel.Text = _isReaderConnected() ? "已连接" : "未连接";
             _rfidStatusLabel.ForeColor = _isReaderConnected() ? Color.DarkGreen : Color.DarkRed;
-            var definitions = GetConfiguredTags();
             var statusByEpc = _getLiveTagStatuses();
             var now = DateTime.Now;
+            RefreshEpcSelectors(statusByEpc, now);
+            var definitions = GetConfiguredTags();
             while (_tagRows.Count < definitions.Length)
             {
                 _tagRows.Add(new ExperimentTagMonitorRow());
@@ -282,7 +312,7 @@ namespace ImpinjR700
                 {
                     row.Rssi = double.NaN;
                     row.ReadCount = 0;
-                    row.Status = string.IsNullOrWhiteSpace(definition.Epc) ? "未配置 EPC" : "未读取";
+                    row.Status = string.IsNullOrWhiteSpace(definition.Epc) ? "待绑定" : "未读取";
                 }
             }
 
@@ -431,13 +461,69 @@ namespace ImpinjR700
 
         private bool AreAllExperimentTagsOnline(DateTime now) => _tagRows.Count == 5 && _tagRows.All(item => item.Status == "正常") && _isReaderConnected();
         private static bool IsOnline(DateTime lastSeen, DateTime now) => lastSeen != DateTime.MinValue && now - lastSeen <= TimeSpan.FromSeconds(3);
-        private ExperimentTagDefinition[] GetConfiguredTags() => _epcBoxes.Select((box, index) => new ExperimentTagDefinition($"F{index + 1}", box.Text.Trim())).ToArray();
+        private void RefreshEpcSelectors(IReadOnlyDictionary<string, LiveTagStatus> statusByEpc, DateTime now)
+        {
+            var newlyObservedEpcs = statusByEpc
+                .Where(item => IsOnline(item.Value.LastSeen, now))
+                .Select(item => item.Key)
+                .ToArray();
+
+            var hasNewEpc = false;
+            foreach (var epc in newlyObservedEpcs)
+            {
+                hasNewEpc |= _discoveredEpcs.Add(epc);
+            }
+
+            if (!hasNewEpc && _epcSelectors.All(selector => selector.Items.Count > 0))
+            {
+                return;
+            }
+
+            var observedEpcs = _discoveredEpcs
+                .OrderBy(item => item, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            foreach (var selector in _epcSelectors)
+            {
+                var selectedEpc = selector.SelectedItem as string ?? string.Empty;
+                selector.BeginUpdate();
+                try
+                {
+                    selector.Items.Clear();
+                    selector.Items.Add(string.Empty);
+                    foreach (var epc in observedEpcs)
+                    {
+                        selector.Items.Add(epc);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(selectedEpc) &&
+                        !observedEpcs.Contains(selectedEpc, StringComparer.OrdinalIgnoreCase))
+                    {
+                        selector.Items.Add(selectedEpc);
+                    }
+
+                    selector.SelectedItem = selector.Items
+                        .OfType<string>()
+                        .FirstOrDefault(item => string.Equals(item, selectedEpc, StringComparison.OrdinalIgnoreCase))
+                        ?? string.Empty;
+                }
+                finally
+                {
+                    selector.EndUpdate();
+                }
+            }
+        }
+
+        private ExperimentTagDefinition[] GetConfiguredTags() => _epcSelectors
+            .Select((selector, index) => new ExperimentTagDefinition($"F{index + 1}", selector.SelectedItem as string ?? string.Empty))
+            .ToArray();
         private void SetConfigurationEnabled(bool enabled)
         {
             _subjectIdBox.Enabled = enabled;
             _sessionIdBox.Enabled = enabled;
             _outputDirectoryBox.Enabled = enabled;
-            foreach (var box in _epcBoxes) box.Enabled = enabled;
+            _refreshEpcButton.Enabled = enabled;
+            foreach (var selector in _epcSelectors) selector.Enabled = enabled;
         }
 
         private static Label CreateValueLabel() => new() { AutoSize = true, Font = new Font("Microsoft YaHei", 10, FontStyle.Bold), ForeColor = Color.FromArgb(31, 78, 121) };
