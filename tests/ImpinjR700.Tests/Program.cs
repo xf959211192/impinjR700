@@ -4,6 +4,10 @@ using System.Reflection;
 using System.Windows.Forms;
 using ImpinjR700;
 
+EpcMergeChecks.Run();
+EpcWriteChecks.Run();
+GestureModelChecks.Run();
+
 var assembly = typeof(Form1).Assembly;
 var layoutType = assembly.GetType("ImpinjR700.PlotSplitLayout")
     ?? throw new InvalidOperationException("缺少 PlotSplitLayout 类型。");
@@ -93,9 +97,53 @@ AssertEqual(false, rawReads[0].IsValidWindow, "0～1 秒稳定阶段不属于有
 AssertEqual(true, rawReads[1].IsValidWindow, "1～4 秒属于有效分析区间");
 AssertEqual("F2", rawReads[1].Channel, "原始记录必须保留标签通道映射");
 
+const string aliasEpc = "E200 ALIAS";
+var experimentMerges = EpcMergeMap.Empty.Merge(new[] { experimentTags[0].Epc, aliasEpc }, experimentTags[0].Epc);
+var mergedExperiment = new GestureExperimentSession("S01", "01", experimentTags, GestureExperimentPlan.Create(), experimentMerges.Resolve);
+mergedExperiment.Begin(experimentStart);
+mergedExperiment.Advance(experimentStart.AddSeconds(3));
+mergedExperiment.CaptureRawRead(experimentStart.AddSeconds(4.2), aliasEpc, -48, 1);
+var mergedRead = mergedExperiment.GetRawReadSnapshot()[0];
+AssertEqual(aliasEpc, mergedRead.Epc, "实验必须保留成员的原始 EPC");
+AssertEqual(experimentTags[0].Epc, mergedRead.LogicalEpc, "实验必须记录合并后的 EPC");
+AssertEqual("F1", mergedRead.Channel, "合并组成员必须归到同一实验通道");
+
+var unboundExperiment = new GestureExperimentSession("S02", "02", Array.Empty<ExperimentTagDefinition>(), experimentPlan);
+unboundExperiment.Begin(experimentStart);
+unboundExperiment.Advance(experimentStart.AddSeconds(3));
+unboundExperiment.CaptureRawRead(experimentStart.AddSeconds(4.5), "E200UNBOUND", -55, 1);
+var unboundReads = unboundExperiment.GetRawReadSnapshot();
+AssertEqual(1, unboundReads.Count, "未绑定 EPC 时仍应允许开始并保存原始读取");
+AssertEqual("未配置", unboundReads[0].Channel, "未绑定 EPC 的原始读取应明确标记为未配置");
+
+var blankEpcExperiment = new GestureExperimentSession(
+    "S03",
+    "03",
+    new[] { new ExperimentTagDefinition("F1", string.Empty, IsBlankEpc: true) },
+    experimentPlan);
+blankEpcExperiment.Begin(experimentStart);
+blankEpcExperiment.Advance(experimentStart.AddSeconds(3));
+blankEpcExperiment.CaptureRawRead(experimentStart.AddSeconds(4.5), "   ", -53, 1);
+var blankEpcReads = blankEpcExperiment.GetRawReadSnapshot();
+AssertEqual(1, blankEpcReads.Count, "空白 EPC 标签应保存原始读取");
+AssertEqual("F1", blankEpcReads[0].Channel, "空白 EPC 标签必须映射到已绑定通道");
+
 var epcSelectorField = typeof(GestureExperimentForm).GetField("_epcSelectors", BindingFlags.Instance | BindingFlags.NonPublic)
     ?? throw new InvalidOperationException("手势实验窗体缺少已读 EPC 绑定选择器。");
 AssertEqual(typeof(ComboBox[]), epcSelectorField.FieldType, "EPC 必须通过只读下拉列表绑定，而不是手动文本输入");
+
+var unboundOptionField = typeof(GestureExperimentForm).GetField("UnboundEpcOption", BindingFlags.Static | BindingFlags.NonPublic)
+    ?? throw new InvalidOperationException("手势实验窗体缺少不绑定 EPC 选项。");
+AssertEqual("（不绑定）", (string)unboundOptionField.GetRawConstantValue()!, "下拉列表必须提供可见的不绑定选项");
+
+var blankOptionField = typeof(GestureExperimentForm).GetField("BlankEpcOption", BindingFlags.Static | BindingFlags.NonPublic)
+    ?? throw new InvalidOperationException("手势实验窗体缺少空白 EPC 标签选项。");
+AssertEqual("（空白 EPC 标签）", (string)blankOptionField.GetRawConstantValue()!, "下拉列表必须提供可见的空白 EPC 标签选项");
+
+var normalizeEpcMethod = typeof(GestureExperimentForm).GetMethod("NormalizeEpc", BindingFlags.Static | BindingFlags.NonPublic)
+    ?? throw new InvalidOperationException("手势实验窗体缺少 EPC 规范化处理。");
+AssertEqual(string.Empty, (string)normalizeEpcMethod.Invoke(null, new object?[] { "   " })!, "空白 EPC 不能作为可绑定标签选项");
+AssertEqual("E200 0017", (string)normalizeEpcMethod.Invoke(null, new object?[] { "  E200 0017  " })!, "EPC 绑定前应移除首尾空白");
 
 Console.WriteLine("全部测试通过。");
 

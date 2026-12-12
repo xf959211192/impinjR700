@@ -178,8 +178,15 @@ namespace ImpinjR700
             MaxRssi = 2
         }
 
-        public Form1()
+        public Form1() : this(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "ImpinjR700", "epc-merges-gesture.json"))
         {
+        }
+
+        internal Form1(string epcMergeFilePath)
+        {
+            _epcMergeFilePath = epcMergeFilePath;
             InitializeComponent();
             _readHistoryBinding = new BindingList<TagReadRecord>();
             _plotRenderTimer = new System.Windows.Forms.Timer
@@ -910,6 +917,10 @@ namespace ImpinjR700
             _panelEpcFilterMode.Controls.Add(_buttonSelectAllEpcs);
             _panelEpcFilterMode.Controls.Add(_buttonClearEpcs);
             _panelEpcFilterMode.Controls.Add(_buttonInvertEpcs);
+            ConfigureEpcMergeControls(_panelEpcFilterMode);
+            var epcWriteButton = new Button();
+            ConfigureEpcSelectionActionButton(epcWriteButton, "写入标签 EPC…", (_, _) => OpenEpcWriteDialog());
+            _panelEpcFilterMode.Controls.Add(epcWriteButton);
 
             _tableEpcFilter.ColumnCount = 1;
             _tableEpcFilter.RowCount = 2;
@@ -1062,7 +1073,9 @@ namespace ImpinjR700
                     () => HasActiveReader(),
                     EnsureReadingForGestureExperiment,
                     GetLiveTagStatusSnapshot,
-                    AppendLog);
+                    () => _epcMerges.Resolve,
+                    AppendLog,
+                    () => _isSignalTestRunning);
                 _gestureExperimentForm.FormClosed += (_, _) => _gestureExperimentForm = null;
             }
 
@@ -1091,8 +1104,9 @@ namespace ImpinjR700
             foreach (var pair in _tagIndex)
             {
                 var tag = pair.Value;
-                snapshot[pair.Key] = new LiveTagStatus(
-                    pair.Key,
+                var epc = pair.Key?.Trim() ?? string.Empty;
+                snapshot[epc] = new LiveTagStatus(
+                    epc,
                     tag.Antenna,
                     tag.Rssi,
                     tag.ReadCount,
@@ -1155,6 +1169,10 @@ namespace ImpinjR700
         /// </summary>
         private void StartReading(bool timedRead)
         {
+            if (_epcWriteDialogOpen)
+            {
+                return;
+            }
             TraceDebugState("StartReading ENTER", _reader, $"timedRead={timedRead}");
             var reader = GetActiveReader();
             if (reader == null)
@@ -1780,6 +1798,22 @@ namespace ImpinjR700
 
         private void AutoSaveAntennaSelectionOnReader(ImpinjReader reader, IReadOnlyCollection<ushort> selectedPorts)
         {
+            _antennaSettingsGate.Wait();
+            try
+            {
+                if (ReferenceEquals(GetActiveReader(), reader))
+                {
+                    SaveAntennaSelectionOnReader(reader, selectedPorts);
+                }
+            }
+            finally
+            {
+                _antennaSettingsGate.Release();
+            }
+        }
+
+        private void SaveAntennaSelectionOnReader(ImpinjReader reader, IReadOnlyCollection<ushort> selectedPorts)
+        {
             TraceDebugState("AutoSaveAntennaSelectionOnReader ENTER", reader, $"ports={FormatDebugPorts(selectedPorts)}");
             try
             {
@@ -2061,22 +2095,23 @@ namespace ImpinjR700
         /// </summary>
         private void Reader_TagsReported(ImpinjReader reader, TagReport report)
         {
-            if (!IsHandleCreated || IsDisposed)
+            if (_epcWriteDialogOpen || !IsHandleCreated || IsDisposed)
             {
                 return;
             }
 
             foreach (Tag tag in report)
             {
+                var rawEpc = tag.Epc.ToString();
                 var timestamp = DateTime.Now;
                 var experimentForm = _gestureExperimentForm;
                 if (experimentForm != null && !experimentForm.IsDisposed)
                 {
-                    experimentForm.CaptureRawRead(timestamp, tag.Epc.ToString(), tag.PeakRssiInDbm, tag.AntennaPortNumber);
+                    experimentForm.CaptureRawRead(timestamp, rawEpc, tag.PeakRssiInDbm, tag.AntennaPortNumber);
                 }
 
                 _pendingTagQueue.Enqueue(new PendingTagReportItem(
-                    tag.Epc.ToString(),
+                    rawEpc,
                     tag.AntennaPortNumber,
                     tag.PeakRssiInDbm,
                     ExtractPhaseRadians(tag),
@@ -2102,48 +2137,7 @@ namespace ImpinjR700
 
             foreach (var item in batch)
             {
-                var epc = item.Epc;
-                if (!ShouldCacheRecord(epc))
-                {
-                    continue;
-                }
-
-                var firstSeen = item.FirstSeen;
-                var lastSeen = item.LastSeen;
-
-                if (!_tagIndex.TryGetValue(epc, out var viewModel))
-                {
-                    viewModel = new TagViewModel(epc)
-                    {
-                        FirstSeen = firstSeen
-                    };
-                    _tagIndex[epc] = viewModel;
-                    epcListChanged = true;
-                }
-
-                viewModel.LastSeen = lastSeen;
-                viewModel.Antenna = FormatAntenna(item.AntennaPort);
-                viewModel.Rssi = item.Rssi;
-                viewModel.Phase = item.Phase;
-
-                var reportedCount = item.ReportedCount;
-                if (reportedCount <= 0 || reportedCount < viewModel.ReadCount)
-                {
-                    reportedCount = (ushort)(viewModel.ReadCount + 1);
-                }
-                viewModel.ReadCount = reportedCount;
-
-                var record = new TagReadRecord(
-                    epc,
-                    item.AntennaPort,
-                    FormatAntenna(item.AntennaPort),
-                    item.Rssi,
-                    viewModel.Phase,
-                    reportedCount,
-                    firstSeen,
-                    lastSeen);
-                AppendCurrentMaxRssiSample(record);
-                newRecords.Add(record);
+                epcListChanged |= AddTagSample(item, newRecords);
             }
 
             AddReadHistoryRecords(newRecords);
@@ -2319,7 +2313,11 @@ namespace ImpinjR700
                 return;
             }
 
-            _latestRecordByPlotSeries[new PlotSeriesKey(currentRecord.Epc, currentRecord.AntennaPort)] = currentRecord;
+            var key = new PlotSeriesKey(currentRecord.Epc, currentRecord.AntennaPort);
+            if (!_latestRecordByPlotSeries.TryGetValue(key, out var previous) || currentRecord.LastSeen >= previous.LastSeen)
+            {
+                _latestRecordByPlotSeries[key] = currentRecord;
+            }
 
             TagReadRecord? maxRecord = null;
             foreach (var record in _latestRecordByPlotSeries.Values)
@@ -2517,44 +2515,12 @@ namespace ImpinjR700
             var rssi = Math.Clamp(baseRssi + periodic + fastRipple + noise, -82, -30);
             var phase = (elapsedSeconds * 1.8 + phaseShift) % (2 * Math.PI);
 
-            if (!ShouldCacheRecord(epc))
-            {
-                return false;
-            }
-
-            var isNewTag = !_tagIndex.TryGetValue(epc, out var viewModel);
-            if (isNewTag)
-            {
-                viewModel = new TagViewModel(epc)
-                {
-                    FirstSeen = now
-                };
-                _tagIndex[epc] = viewModel;
-            }
-
             _signalReadCountByEpc.TryGetValue(epc, out var currentCount);
             var nextCount = (ushort)Math.Min(ushort.MaxValue, currentCount + 1);
             _signalReadCountByEpc[epc] = nextCount;
 
-            viewModel!.LastSeen = now;
-            viewModel.Antenna = FormatAntenna(antennaPort);
-            viewModel.Rssi = rssi;
-            viewModel.Phase = phase;
-            viewModel.ReadCount = nextCount;
-
-            var record = new TagReadRecord(
-                epc,
-                antennaPort,
-                FormatAntenna(antennaPort),
-                rssi,
-                phase,
-                nextCount,
-                viewModel.FirstSeen,
-                now);
-            AppendCurrentMaxRssiSample(record);
-            newRecords.Add(record);
-
-            return isNewTag;
+            return AddTagSample(new PendingTagReportItem(epc, antennaPort, rssi, phase, nextCount, now, now),
+                newRecords, simulated: true);
         }
 
         private readonly record struct SimulatedEpcProfile(
@@ -2646,21 +2612,28 @@ namespace ImpinjR700
             return filtered;
         }
 
-        private void RefreshEpcSelectionList()
+        private void RefreshEpcSelectionList(HashSet<string>? selections = null)
         {
             _isUpdatingEpcSelection = true;
-            var existingSelections = new HashSet<string>(
+            var existingSelections = selections ?? new HashSet<string>(
                 checkedListEpcSelection.CheckedItems.Cast<string>(),
-                StringComparer.Ordinal);
+                StringComparer.OrdinalIgnoreCase);
+            var focusedEpc = checkedListEpcSelection.SelectedItem as string;
 
             checkedListEpcSelection.BeginUpdate();
             checkedListEpcSelection.Items.Clear();
 
-            foreach (var epc in _tagIndex.Keys.OrderBy(k => k, StringComparer.Ordinal))
+            foreach (var epc in _observedRawEpcs.Select(_epcMerges.Resolve)
+                         .Union(existingSelections, StringComparer.OrdinalIgnoreCase)
+                         .Order(StringComparer.Ordinal))
             {
                 checkedListEpcSelection.Items.Add(epc, existingSelections.Contains(epc));
             }
 
+            if (focusedEpc != null)
+            {
+                checkedListEpcSelection.SelectedItem = _epcMerges.Resolve(focusedEpc);
+            }
             checkedListEpcSelection.EndUpdate();
             _isUpdatingEpcSelection = false;
         }
@@ -4020,6 +3993,11 @@ namespace ImpinjR700
         /// </summary>
         private void BeginReconnectLoop()
         {
+            if (_epcWriteDialogOpen)
+            {
+                return;
+            }
+
             TraceDebugState("BeginReconnectLoop ENTER");
             if (string.IsNullOrWhiteSpace(_readerAddress))
             {
@@ -4179,6 +4157,8 @@ namespace ImpinjR700
         {
             ResetPendingTagQueue();
             _tagIndex.Clear();
+            _latestReadByRawEpc.Clear();
+            _observedRawEpcs.Clear();
             _latestRecordByPlotSeries.Clear();
             _signalReadCountByEpc.Clear();
             lock (_cacheLock)
@@ -4187,6 +4167,7 @@ namespace ImpinjR700
                 _maxRssiSamples.Clear();
             }
             RefreshEpcSelectionList();
+            RefreshSelectedPlotEpcsCache();
             ResetPlotData();
             ForceStatisticsRefresh();
             UpdateExportButtons();
@@ -4604,7 +4585,7 @@ namespace ImpinjR700
 
             var builder = new StringBuilder();
             var relativeTimeBaseline = GetExportRelativeTimeBaseline(records);
-            builder.AppendLine("最后读取时间,相对时间(s),EPC,天线,RSSI (dBm),相位 (rad),首次读取时间");
+            builder.AppendLine("最后读取时间,相对时间(s),EPC,天线,RSSI (dBm),相位 (rad),首次读取时间,原始 EPC");
 
             foreach (var record in records)
             {
@@ -4614,7 +4595,8 @@ namespace ImpinjR700
                 builder.Append(EscapeCsvValue(record.Antenna)).Append(',');
                 builder.Append(record.Rssi.ToString("F1")).Append(',');
                 builder.Append(double.IsNaN(record.Phase) ? string.Empty : record.Phase.ToString("F1")).Append(',');
-                builder.AppendLine(EscapeCsvValue(FormatTimestamp(record.FirstSeen)));
+                builder.Append(EscapeCsvValue(FormatTimestamp(record.FirstSeen))).Append(',');
+                builder.AppendLine(EscapeCsvValue(record.RawEpc));
             }
 
             builder.AppendLine();
@@ -4702,7 +4684,7 @@ namespace ImpinjR700
             using var workbook = new XLWorkbook();
             var sheet = workbook.Worksheets.Add("Tag History");
 
-            string[] headers = { "最后读取时间", "相对时间(s)", "EPC", "天线", "RSSI (dBm)", "相位 (rad)", "首次读取时间" };
+            string[] headers = { "最后读取时间", "相对时间(s)", "EPC", "天线", "RSSI (dBm)", "相位 (rad)", "首次读取时间", "原始 EPC" };
             for (var col = 0; col < headers.Length; col++)
             {
                 sheet.Cell(1, col + 1).Value = headers[col];
@@ -4720,6 +4702,7 @@ namespace ImpinjR700
                 sheet.Cell(row, 5).Value = record.Rssi;
                 sheet.Cell(row, 6).Value = double.IsNaN(record.Phase) ? string.Empty : record.Phase;
                 sheet.Cell(row, 7).Value = FormatTimestamp(record.FirstSeen);
+                sheet.Cell(row, 8).Value = record.RawEpc;
                 row++;
             }
 
@@ -5144,9 +5127,11 @@ namespace ImpinjR700
 
         private sealed class TagReadRecord
         {
-            public TagReadRecord(string epc, ushort antennaPort, string antenna, double rssi, double phase, ushort readCount, DateTime firstSeen, DateTime lastSeen)
+            public TagReadRecord(string epc, ushort antennaPort, string antenna, double rssi, double phase,
+                int readCount, DateTime firstSeen, DateTime lastSeen, string rawEpc)
             {
                 Epc = epc;
+                RawEpc = rawEpc;
                 AntennaPort = antennaPort;
                 Antenna = antenna;
                 Rssi = rssi;
@@ -5157,11 +5142,12 @@ namespace ImpinjR700
             }
 
             public string Epc { get; }
+            public string RawEpc { get; }
             public ushort AntennaPort { get; }
             public string Antenna { get; }
             public double Rssi { get; }
             public double Phase { get; }
-            public ushort ReadCount { get; }
+            public int ReadCount { get; }
             public DateTime FirstSeen { get; }
             public DateTime LastSeen { get; }
             public string RssiDisplay => $"{Rssi:F1}";
@@ -5169,6 +5155,13 @@ namespace ImpinjR700
             public string ReadCountDisplay => ReadCount.ToString();
             public string FirstSeenDisplay => FormatTimestamp(FirstSeen);
             public string LastSeenDisplay => FormatTimestamp(LastSeen);
+
+            public TagReadRecord WithLogicalEpc(string epc) => Epc == epc
+                ? this
+                : new TagReadRecord(epc, AntennaPort, Antenna, Rssi, Phase, ReadCount, FirstSeen, LastSeen, RawEpc);
+
+            public TagReadRecord WithReadCountAndFirstSeen(int readCount, DateTime firstSeen) =>
+                new(Epc, AntennaPort, Antenna, Rssi, Phase, readCount, firstSeen, LastSeen, RawEpc);
         }
 
         private readonly record struct StatisticsRow(
@@ -5269,8 +5262,8 @@ namespace ImpinjR700
 
             public string PhaseDisplay => double.IsNaN(Phase) ? string.Empty : Phase.ToString("F1");
 
-            private ushort _readCount;
-            public ushort ReadCount
+            private int _readCount;
+            public int ReadCount
             {
                 get => _readCount;
                 set

@@ -81,7 +81,7 @@ namespace ImpinjR700
 
     public readonly record struct GestureTrialDefinition(int TrialId, int Gesture);
 
-    public readonly record struct ExperimentTagDefinition(string Channel, string Epc);
+    public readonly record struct ExperimentTagDefinition(string Channel, string Epc, bool IsBlankEpc = false);
 
     public readonly record struct LiveTagStatus(
         string Epc,
@@ -105,10 +105,12 @@ namespace ImpinjR700
     {
         private readonly object _sync = new();
         private readonly IReadOnlyDictionary<string, string> _channelByEpc;
+        private readonly string? _blankEpcChannel;
         private readonly List<TrialRun> _plannedRuns;
         private readonly List<TrialRun> _allRuns;
         private readonly Queue<TrialRun> _retryRuns = new();
         private readonly List<ExperimentRawRead> _rawReads = new();
+        private readonly Func<string, string> _resolveEpc;
         private int _nextPlannedIndex;
         private TrialRun? _currentRun;
         private DateTime _phaseStartedAt;
@@ -119,18 +121,26 @@ namespace ImpinjR700
             string subjectId,
             string sessionId,
             IReadOnlyList<ExperimentTagDefinition> tags,
-            IReadOnlyList<GestureTrialDefinition> plan)
+            IReadOnlyList<GestureTrialDefinition> plan,
+            Func<string, string>? resolveEpc = null)
         {
             SubjectId = ValidateIdentifier(subjectId, "受试者编号");
             SessionId = ValidateIdentifier(sessionId, "实验编号");
             Tags = ValidateTags(tags);
+            _resolveEpc = resolveEpc ?? (epc => epc);
             Plan = plan?.ToArray() ?? throw new ArgumentNullException(nameof(plan));
             if (Plan.Count != GestureExperimentPlan.TotalTrialCount)
             {
                 throw new ArgumentException($"实验计划必须包含 {GestureExperimentPlan.TotalTrialCount} 个试次。", nameof(plan));
             }
 
-            _channelByEpc = Tags.ToDictionary(item => item.Epc, item => item.Channel, StringComparer.Ordinal);
+            _channelByEpc = Tags
+                .Where(item => !item.IsBlankEpc)
+                .ToDictionary(item => item.Epc, item => item.Channel, StringComparer.Ordinal);
+            _blankEpcChannel = Tags
+                .Where(item => item.IsBlankEpc)
+                .Select(item => item.Channel)
+                .SingleOrDefault();
             _plannedRuns = Plan.Select(item => new TrialRun(item.TrialId, item.Gesture, 1)).ToList();
             _allRuns = _plannedRuns.ToList();
         }
@@ -354,6 +364,7 @@ namespace ImpinjR700
                     return;
                 }
 
+                var logicalEpc = _resolveEpc(epc?.Trim() ?? string.Empty);
                 _rawReads.Add(new ExperimentRawRead(
                     SubjectId,
                     SessionId,
@@ -362,12 +373,13 @@ namespace ImpinjR700
                     _currentRun.Gesture,
                     timestamp,
                     relativeTime,
-                    epc,
-                    _channelByEpc.TryGetValue(epc.Trim().ToUpperInvariant(), out var channel) ? channel : "未配置",
+                    epc ?? string.Empty,
+                    ResolveChannel(logicalEpc),
                     rssi,
                     antenna,
                     GestureExperimentPlan.IsInValidWindow(relativeTime),
-                    _currentRun.IsValid));
+                    _currentRun.IsValid)
+                    { LogicalEpc = logicalEpc });
             }
         }
 
@@ -409,7 +421,7 @@ namespace ImpinjR700
         private static string BuildRawCsv(IEnumerable<ExperimentRawRead> reads)
         {
             var builder = new StringBuilder();
-            builder.AppendLine("subject_id,session_id,trial_id,attempt,gesture,timestamp,relative_time,EPC,channel,RSSI,antenna,is_valid_window,is_trial_valid");
+            builder.AppendLine("subject_id,session_id,trial_id,attempt,gesture,timestamp,relative_time,EPC,channel,RSSI,antenna,is_valid_window,is_trial_valid,logical_epc");
             foreach (var item in reads.OrderBy(item => item.Timestamp))
             {
                 builder.Append(Escape(item.SubjectId)).Append(',')
@@ -424,7 +436,8 @@ namespace ImpinjR700
                     .Append(item.Rssi.ToString("F2", CultureInfo.InvariantCulture)).Append(',')
                     .Append(item.Antenna).Append(',')
                     .Append(item.IsValidWindow ? '1' : '0').Append(',')
-                    .Append(item.IsTrialValid ? '1' : '0').AppendLine();
+                    .Append(item.IsTrialValid ? '1' : '0').Append(',')
+                    .Append(Escape(item.LogicalEpc)).AppendLine();
             }
 
             return builder.ToString();
@@ -485,20 +498,42 @@ namespace ImpinjR700
 
         private static IReadOnlyList<ExperimentTagDefinition> ValidateTags(IReadOnlyList<ExperimentTagDefinition> tags)
         {
-            if (tags == null || tags.Count != 5)
+            if (tags == null)
             {
-                throw new ArgumentException("必须配置恰好 5 个实验标签。", nameof(tags));
+                throw new ArgumentNullException(nameof(tags));
             }
 
-            var validated = tags.Select(item => new ExperimentTagDefinition(item.Channel.Trim(), item.Epc.Trim().ToUpperInvariant())).ToArray();
-            if (validated.Any(item => string.IsNullOrWhiteSpace(item.Channel) || string.IsNullOrWhiteSpace(item.Epc)) ||
-                validated.Select(item => item.Channel).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 5 ||
-                validated.Select(item => item.Epc).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 5)
+            if (tags.Count > 5)
             {
-                throw new ArgumentException("F1～F5 的名称和 EPC 都必须填写且不能重复。", nameof(tags));
+                throw new ArgumentException("最多只能绑定 5 个实验标签。", nameof(tags));
+            }
+
+            var validated = tags
+                .Select(item => new ExperimentTagDefinition(
+                    item.Channel.Trim(),
+                    item.IsBlankEpc ? string.Empty : item.Epc.Trim().ToUpperInvariant(),
+                    item.IsBlankEpc))
+                .ToArray();
+            if (validated.Any(item => string.IsNullOrWhiteSpace(item.Channel) || (!item.IsBlankEpc && string.IsNullOrWhiteSpace(item.Epc))) ||
+                validated.Select(item => item.Channel).Distinct(StringComparer.OrdinalIgnoreCase).Count() != validated.Length ||
+                validated.Where(item => !item.IsBlankEpc).Select(item => item.Epc).Distinct(StringComparer.OrdinalIgnoreCase).Count() != validated.Count(item => !item.IsBlankEpc) ||
+                validated.Count(item => item.IsBlankEpc) > 1)
+            {
+                throw new ArgumentException("已绑定标签的名称和 EPC 都必须填写且不能重复；空白 EPC 标签最多只能绑定一个。", nameof(tags));
             }
 
             return validated;
+        }
+
+        private string ResolveChannel(string epc)
+        {
+            var normalizedEpc = epc?.Trim().ToUpperInvariant() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(normalizedEpc) && !string.IsNullOrWhiteSpace(_blankEpcChannel))
+            {
+                return _blankEpcChannel;
+            }
+
+            return _channelByEpc.TryGetValue(normalizedEpc, out var channel) ? channel : "未配置";
         }
 
         private static string SanitizeFileName(string value)
@@ -544,7 +579,10 @@ namespace ImpinjR700
         double Rssi,
         ushort Antenna,
         bool IsValidWindow,
-        bool IsTrialValid);
+        bool IsTrialValid)
+    {
+        public string LogicalEpc { get; init; } = Epc;
+    }
 
     public readonly record struct ExperimentExportResult(string RawCsvPath, string SummaryCsvPath, int RawReadCount, int CompletedValidTrialCount);
 

@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
+    <InternalsVisibleTo Include="ImpinjR700.Tests" />
+    <EmbeddedResource Include="GestureAssets/RFID_Gesture_Hand_Palm.glb" />
   </ItemGroup>
 
 </Project>

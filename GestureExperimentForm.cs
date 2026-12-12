@@ -16,12 +16,16 @@ namespace ImpinjR700
     {
         private readonly Func<bool> _isReaderConnected;
         private readonly Func<bool> _ensureReading;
+        private readonly Func<bool> _isSignalTestRunning;
         private readonly Func<IReadOnlyDictionary<string, LiveTagStatus>> _getLiveTagStatuses;
+        private readonly Func<Func<string, string>> _getEpcResolverSnapshot;
         private readonly Action<string> _appendLog;
         private readonly System.Windows.Forms.Timer _timer = new() { Interval = 100 };
         private readonly TextBox _subjectIdBox = new() { Text = "S01", Width = 100 };
         private readonly TextBox _sessionIdBox = new() { Text = "01", Width = 80 };
         private readonly TextBox _outputDirectoryBox = new() { Width = 470 };
+        private const string UnboundEpcOption = "（不绑定）";
+        private const string BlankEpcOption = "（空白 EPC 标签）";
         private readonly ComboBox[] _epcSelectors = Enumerable.Range(1, 5)
             .Select(_ => new ComboBox { Width = 250, DropDownStyle = ComboBoxStyle.DropDownList })
             .ToArray();
@@ -35,28 +39,34 @@ namespace ImpinjR700
         private readonly Label _progressLabel = CreateValueLabel();
         private readonly Label _phaseLabel = new() { AutoSize = true, Font = new Font("Microsoft YaHei", 12, FontStyle.Bold), ForeColor = Color.FromArgb(31, 78, 121) };
         private readonly Label _gestureLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Microsoft YaHei", 48, FontStyle.Bold), ForeColor = Color.FromArgb(31, 78, 121), Dock = DockStyle.Fill };
-        private readonly Label _instructionLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Microsoft YaHei", 16, FontStyle.Bold), Dock = DockStyle.Fill };
-        private readonly Label _remainingLabel = new() { AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Microsoft YaHei", 16), Dock = DockStyle.Fill };
-        private readonly GestureDiagramControl _gestureDiagram = new() { Dock = DockStyle.Fill, BackColor = Color.White };
+        private readonly Label _instructionLabel = new() { AutoSize = true, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Microsoft YaHei", 16, FontStyle.Bold), Dock = DockStyle.Fill };
+        private readonly Label _remainingLabel = new() { AutoSize = true, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Microsoft YaHei", 16), Dock = DockStyle.Fill };
+        private readonly GestureDiagramControl _gestureDiagram = new() { Dock = DockStyle.Fill };
+        private readonly Button _previewButton = new() { Text = "预览手势", AutoSize = true };
         private readonly Button _startButton = new() { Text = "开始实验", AutoSize = true };
         private readonly Button _pauseButton = new() { Text = "暂停", AutoSize = true, Enabled = false };
         private readonly Button _invalidateButton = new() { Text = "当前样本作废", AutoSize = true, Enabled = false };
         private readonly Button _recaptureButton = new() { Text = "重新采集", AutoSize = true, Enabled = false };
         private readonly Button _endButton = new() { Text = "结束实验", AutoSize = true, Enabled = false };
-        private GestureExperimentSession? _session;
+        private volatile GestureExperimentSession? _session;
         private bool _waitingForTags;
+        private volatile bool _simulation;
         private bool _exporting;
 
         public GestureExperimentForm(
             Func<bool> isReaderConnected,
             Func<bool> ensureReading,
             Func<IReadOnlyDictionary<string, LiveTagStatus>> getLiveTagStatuses,
-            Action<string> appendLog)
+            Func<Func<string, string>> getEpcResolverSnapshot,
+            Action<string> appendLog,
+            Func<bool>? isSignalTestRunning = null)
         {
             _isReaderConnected = isReaderConnected;
             _ensureReading = ensureReading;
             _getLiveTagStatuses = getLiveTagStatuses;
+            _getEpcResolverSnapshot = getEpcResolverSnapshot;
             _appendLog = appendLog;
+            _isSignalTestRunning = isSignalTestRunning ?? (() => false);
 
             Text = "RFID 手势实验";
             StartPosition = FormStartPosition.CenterParent;
@@ -70,17 +80,31 @@ namespace ImpinjR700
 
             InitializeLayout();
             _timer.Tick += (_, _) => OnTimerTick();
-            FormClosed += (_, _) => _timer.Stop();
             _timer.Start();
             RefreshLiveStatus();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _timer.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         /// <summary>
         /// 由读写器回调线程调用，直接交给线程安全的实验会话保存原始记录。
         /// </summary>
+        internal bool HasActiveExperiment =>
+            _session?.Phase is not (null or GestureExperimentPhase.Ended or GestureExperimentPhase.Completed) || _exporting;
+
         public void CaptureRawRead(DateTime timestamp, string epc, double rssi, ushort antenna)
         {
-            _session?.CaptureRawRead(timestamp, epc, rssi, antenna);
+            if (!_simulation)
+            {
+                _session?.CaptureRawRead(timestamp, epc, rssi, antenna);
+            }
         }
 
         private void InitializeLayout()
@@ -95,8 +119,8 @@ namespace ImpinjR700
             };
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 64));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 36));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
@@ -139,13 +163,16 @@ namespace ImpinjR700
             root.Controls.Add(statusPanel, 0, 1);
 
             var presentation = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4, BackColor = Color.FromArgb(245, 249, 252), Padding = new Padding(12) };
-            presentation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-            presentation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+            presentation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
+            presentation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 68));
             presentation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             presentation.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
             presentation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             presentation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            _phaseLabel.Text = "请扫描并绑定 F1～F5 的已读 EPC 后开始实验";
+            // 空闲和暂停时也预留一行的文字高度，避免模型在界面更新时跳动。
+            _instructionLabel.MinimumSize = new Size(0, TextRenderer.MeasureText("请保持手势 0", _instructionLabel.Font).Height);
+            _remainingLabel.MinimumSize = new Size(0, TextRenderer.MeasureText("倒计时 0.0 s", _remainingLabel.Font).Height);
+            _phaseLabel.Text = "绑定 EPC 后开始采集，或开启模拟测试信号";
             presentation.Controls.Add(_phaseLabel, 0, 0);
             presentation.SetColumnSpan(_phaseLabel, 2);
             presentation.Controls.Add(_gestureLabel, 0, 1);
@@ -162,7 +189,7 @@ namespace ImpinjR700
             root.Controls.Add(tagGroup, 0, 3);
 
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 8, 0, 0) };
-            buttons.Controls.AddRange(new Control[] { _startButton, _pauseButton, _invalidateButton, _recaptureButton, _endButton });
+            buttons.Controls.AddRange(new Control[] { _startButton, _pauseButton, _invalidateButton, _recaptureButton, _endButton, _previewButton });
             root.Controls.Add(buttons, 0, 4);
             _startButton.Click += (_, _) => StartExperiment();
             _refreshEpcButton.Click += (_, _) => StartEpcDiscovery();
@@ -170,6 +197,11 @@ namespace ImpinjR700
             _invalidateButton.Click += (_, _) => InvalidateCurrentTrial();
             _recaptureButton.Click += (_, _) => RequestRecapture();
             _endButton.Click += async (_, _) => await EndAndExportAsync(manualEnd: true);
+            _previewButton.Click += (_, _) =>
+            {
+                using var preview = new GesturePreviewForm();
+                preview.ShowDialog(this);
+            };
         }
 
         private void ConfigureTagGrid()
@@ -194,10 +226,24 @@ namespace ImpinjR700
                 return;
             }
 
+            var simulation = _isSignalTestRunning();
+            if (!simulation && !_isReaderConnected())
+            {
+                MessageBox.Show(this, "请在主窗口连接 RFID 读写器，或开启“模拟测试信号”。", "读写器未连接", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            GestureExperimentSession session;
             try
             {
-                var tags = GetConfiguredTags();
-                _session = new GestureExperimentSession(_subjectIdBox.Text, _sessionIdBox.Text, tags, GestureExperimentPlan.Create());
+                var resolveEpc = _getEpcResolverSnapshot();
+                var tags = simulation ? Array.Empty<ExperimentTagDefinition>() : GetBoundTags().Select(tag =>
+                {
+                    var epc = resolveEpc(tag.Epc);
+                    return tag with { Epc = epc, IsBlankEpc = string.IsNullOrWhiteSpace(epc) };
+                }).ToArray();
+                session = new GestureExperimentSession(simulation ? "SIM" : _subjectIdBox.Text,
+                    simulation ? "01" : _sessionIdBox.Text, tags, GestureExperimentPlan.Create(), resolveEpc);
             }
             catch (Exception exception)
             {
@@ -205,35 +251,48 @@ namespace ImpinjR700
                 return;
             }
 
-            if (!_isReaderConnected())
+            if (!simulation && !_ensureReading())
             {
-                _session = null;
-                MessageBox.Show(this, "请先在主窗口连接 RFID 读写器。", "读写器未连接", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            if (!_ensureReading())
-            {
-                _session = null;
                 MessageBox.Show(this, "无法启动 RFID 读取，请检查读写器和天线配置。", "无法启动读取", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
+            _simulation = simulation;
+            _session = session;
             SetConfigurationEnabled(false);
             _startButton.Enabled = false;
+            _previewButton.Enabled = false;
             _pauseButton.Enabled = true;
-            _invalidateButton.Enabled = true;
-            _recaptureButton.Enabled = true;
+            _invalidateButton.Enabled = !simulation;
+            _recaptureButton.Enabled = !simulation;
             _endButton.Enabled = true;
-            _waitingForTags = true;
-            _timer.Start();
-            _phaseLabel.Text = "正在检查 5 个标签是否在线…";
-            _instructionLabel.Text = "请保持 5 个实验标签位于读写范围内";
-            _appendLog("手势实验已启动，等待 5/5 标签在线。");
+            _waitingForTags = session.Tags.Count > 0;
+            if (_waitingForTags)
+            {
+                _phaseLabel.Text = "正在检查已绑定标签是否在线…";
+                _instructionLabel.Text = "请保持已绑定的实验标签位于读写范围内";
+                _appendLog($"手势实验已启动，等待 {session.Tags.Count} 个已绑定标签在线。");
+            }
+            else
+            {
+                var now = DateTime.Now;
+                session.Begin(now);
+                _appendLog(simulation ? "手势实验已进入离线模拟，开始手势倒计时。" :
+                    "手势实验未绑定 EPC，直接开始第一个手势倒计时；原始读取会保留为未配置标签。");
+            }
+            RefreshLiveStatus();
+            UpdatePresentation(DateTime.Now);
         }
 
         private void StartEpcDiscovery()
         {
+            if (_isSignalTestRunning())
+            {
+                RefreshLiveStatus();
+                _instructionLabel.Text = "模拟测试可直接开始实验";
+                return;
+            }
+
             if (!_isReaderConnected())
             {
                 MessageBox.Show(this, "请先在主窗口连接 RFID 读写器。", "读写器未连接", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -263,11 +322,11 @@ namespace ImpinjR700
             var now = DateTime.Now;
             if (_waitingForTags)
             {
-                if (AreAllExperimentTagsOnline(now))
+                if (AreBoundExperimentTagsOnline(now))
                 {
                     _waitingForTags = false;
                     _session.Begin(now);
-                    _appendLog("5/5 实验标签在线，开始第一个手势倒计时。");
+                    _appendLog("所有已绑定实验标签在线，开始第一个手势倒计时。");
                 }
                 else
                 {
@@ -286,12 +345,15 @@ namespace ImpinjR700
 
         private void RefreshLiveStatus()
         {
-            _rfidStatusLabel.Text = _isReaderConnected() ? "已连接" : "未连接";
-            _rfidStatusLabel.ForeColor = _isReaderConnected() ? Color.DarkGreen : Color.DarkRed;
+            var simulating = _session == null ? _isSignalTestRunning() : _simulation;
+            var connected = _isReaderConnected();
+            _rfidStatusLabel.Text = simulating ? "模拟测试" : connected ? "已连接" : "未连接";
+            _rfidStatusLabel.ForeColor = simulating ? Color.SteelBlue : connected ? Color.DarkGreen : Color.DarkRed;
             var statusByEpc = _getLiveTagStatuses();
             var now = DateTime.Now;
             RefreshEpcSelectors(statusByEpc, now);
             var definitions = GetConfiguredTags();
+            var resolveEpc = _getEpcResolverSnapshot();
             while (_tagRows.Count < definitions.Length)
             {
                 _tagRows.Add(new ExperimentTagMonitorRow());
@@ -302,7 +364,9 @@ namespace ImpinjR700
                 var definition = definitions[index];
                 var row = _tagRows[index];
                 row.Channel = definition.Channel;
-                if (!string.IsNullOrWhiteSpace(definition.Epc) && statusByEpc.TryGetValue(definition.Epc, out var status))
+                var statusEpc = resolveEpc(definition.Epc);
+                if ((definition.IsBlankEpc || !string.IsNullOrWhiteSpace(definition.Epc)) &&
+                    statusByEpc.TryGetValue(statusEpc, out var status))
                 {
                     row.Rssi = status.Rssi;
                     row.ReadCount = status.ReadCount;
@@ -312,18 +376,19 @@ namespace ImpinjR700
                 {
                     row.Rssi = double.NaN;
                     row.ReadCount = 0;
-                    row.Status = string.IsNullOrWhiteSpace(definition.Epc) ? "待绑定" : "未读取";
+                    row.Status = definition.IsBlankEpc || !string.IsNullOrWhiteSpace(definition.Epc) ? "未读取" : "待绑定";
                 }
             }
 
             _tagOnlineLabel.Text = $"{_tagRows.Count(item => item.Status == "正常")} / 5";
             _tagGrid.Refresh();
-            _experimentLabel.Text = _session == null ? "未开始" : $"{_session.SubjectId}-{_session.SessionId}";
+            _experimentLabel.Text = _session == null ? "未开始" : _simulation ? "离线模拟" : $"{_session.SubjectId}-{_session.SessionId}";
             _progressLabel.Text = _session == null ? "0 / 180" : $"{_session.CompletedPlannedTrialCount} / 180";
         }
 
         private void UpdatePresentation(DateTime now)
         {
+            _previewButton.Enabled = !HasActiveExperiment;
             if (_session == null)
             {
                 return;
@@ -331,34 +396,48 @@ namespace ImpinjR700
 
             if (_waitingForTags)
             {
-                _phaseLabel.Text = "正在检查 5 个标签是否在线…";
+                _phaseLabel.Text = "正在检查已绑定标签是否在线…";
                 _gestureLabel.Text = "";
-                _gestureDiagram.Gesture = -1;
-                _instructionLabel.Text = "请保持 5 个实验标签位于读写范围内";
+                _gestureDiagram.ClearPose();
+                _instructionLabel.Text = "请保持已绑定的实验标签位于读写范围内";
                 _remainingLabel.Text = "";
                 return;
             }
 
             var phase = _session.Phase;
             var gesture = _session.CurrentGesture;
-            _gestureDiagram.Gesture = gesture;
-            _gestureLabel.Text = gesture >= 0 ? gesture.ToString() : "";
+            var remaining = _session.GetPhaseRemaining(now);
+            if (phase != GestureExperimentPhase.Paused)
+            {
+                if (phase is GestureExperimentPhase.Countdown or GestureExperimentPhase.Recording)
+                {
+                    _gestureDiagram.ShowGesture(gesture);
+                    _gestureLabel.Text = gesture.ToString();
+                }
+                else if (phase is GestureExperimentPhase.Completed or GestureExperimentPhase.Ended)
+                {
+                    _gestureDiagram.ClearPose();
+                    _gestureLabel.Text = "";
+                }
+            }
+            var prefix = _simulation ? "模拟 · " : "";
             switch (phase)
             {
                 case GestureExperimentPhase.Countdown:
-                    _phaseLabel.Text = $"下一手势 = 手势 {gesture}";
+                    _phaseLabel.Text = $"{prefix}下一手势 = 手势 {gesture}";
                     _instructionLabel.Text = $"请准备手势 {gesture}";
-                    _remainingLabel.Text = $"倒计时 {_session.GetPhaseRemaining(now).TotalSeconds:F1} s";
+                    _remainingLabel.Text = $"倒计时 {remaining.TotalSeconds:F1} s";
                     break;
                 case GestureExperimentPhase.Recording:
-                    _phaseLabel.Text = $"正在采集：手势 {gesture}";
+                    _phaseLabel.Text = _simulation ? $"模拟 · 展示手势 {gesture}" : $"正在采集：手势 {gesture}";
                     _instructionLabel.Text = $"请保持手势 {gesture}";
-                    _remainingLabel.Text = $"剩余 {_session.GetPhaseRemaining(now).TotalSeconds:F1} s（有效分析区间 1～4 s）";
+                    _remainingLabel.Text = _simulation ? $"剩余 {remaining.TotalSeconds:F1} s" :
+                        $"剩余 {remaining.TotalSeconds:F1} s（有效分析区间 1～4 s）";
                     break;
                 case GestureExperimentPhase.Resting:
                     _phaseLabel.Text = "当前试次已结束";
                     _instructionLabel.Text = "请放松并恢复初始姿态";
-                    _remainingLabel.Text = $"休息 {_session.GetPhaseRemaining(now).TotalSeconds:F1} s";
+                    _remainingLabel.Text = $"休息 {remaining.TotalSeconds:F1} s";
                     break;
                 case GestureExperimentPhase.Paused:
                     _phaseLabel.Text = "实验已暂停";
@@ -429,6 +508,27 @@ namespace ImpinjR700
             {
                 _session.End(DateTime.Now);
             }
+            _waitingForTags = false;
+            UpdatePresentation(DateTime.Now);
+
+            if (_simulation)
+            {
+                _session = null;
+                _simulation = false;
+                _exporting = false;
+                SetConfigurationEnabled(true);
+                _startButton.Enabled = true;
+                _pauseButton.Enabled = false;
+                _pauseButton.Text = "暂停";
+                _endButton.Enabled = false;
+                _previewButton.Enabled = true;
+                _phaseLabel.Text = "模拟实验已结束";
+                _instructionLabel.Text = "可开始新一轮模拟实验";
+                _appendLog("手势模拟实验已结束。");
+                _timer.Start();
+                RefreshLiveStatus();
+                return;
+            }
 
             try
             {
@@ -456,25 +556,49 @@ namespace ImpinjR700
             finally
             {
                 _exporting = false;
+                _previewButton.Enabled = !HasActiveExperiment;
             }
         }
 
-        private bool AreAllExperimentTagsOnline(DateTime now) => _tagRows.Count == 5 && _tagRows.All(item => item.Status == "正常") && _isReaderConnected();
+        private bool AreBoundExperimentTagsOnline(DateTime now)
+        {
+            if (!_isReaderConnected() || _session == null)
+            {
+                return false;
+            }
+
+            var statusByEpc = _getLiveTagStatuses();
+            return _session.Tags.All(tag =>
+                statusByEpc.TryGetValue(tag.IsBlankEpc ? string.Empty : tag.Epc, out var status) &&
+                IsOnline(status.LastSeen, now));
+        }
         private static bool IsOnline(DateTime lastSeen, DateTime now) => lastSeen != DateTime.MinValue && now - lastSeen <= TimeSpan.FromSeconds(3);
         private void RefreshEpcSelectors(IReadOnlyDictionary<string, LiveTagStatus> statusByEpc, DateTime now)
         {
+            if (_session != null)
+            {
+                return;
+            }
+
+            var resolveEpc = _getEpcResolverSnapshot();
+            var hasOnlineBlankEpc = statusByEpc.Any(item =>
+                IsOnline(item.Value.LastSeen, now) && string.IsNullOrWhiteSpace(item.Key));
             var newlyObservedEpcs = statusByEpc
                 .Where(item => IsOnline(item.Value.LastSeen, now))
-                .Select(item => item.Key)
+                .Select(item => NormalizeEpc(item.Key))
+                .Where(epc => !string.IsNullOrWhiteSpace(epc))
                 .ToArray();
 
             var hasNewEpc = false;
+            hasNewEpc |= _discoveredEpcs.RemoveWhere(epc => !StringComparer.OrdinalIgnoreCase.Equals(epc, resolveEpc(epc))) > 0;
             foreach (var epc in newlyObservedEpcs)
             {
                 hasNewEpc |= _discoveredEpcs.Add(epc);
             }
 
-            if (!hasNewEpc && _epcSelectors.All(selector => selector.Items.Count > 0))
+            var needsBlankEpcOptionRefresh = _epcSelectors.Any(selector =>
+                selector.Items.Contains(BlankEpcOption) != (hasOnlineBlankEpc || IsBlankEpcSelected(selector)));
+            if (!hasNewEpc && !needsBlankEpcOptionRefresh && _epcSelectors.All(selector => selector.Items.Count > 0))
             {
                 return;
             }
@@ -485,12 +609,17 @@ namespace ImpinjR700
 
             foreach (var selector in _epcSelectors)
             {
-                var selectedEpc = selector.SelectedItem as string ?? string.Empty;
+                var selectedEpc = resolveEpc(NormalizeEpc(GetSelectedEpc(selector)));
+                var isBlankEpcSelected = selectedEpc.Length == 0 && IsBlankEpcSelected(selector);
                 selector.BeginUpdate();
                 try
                 {
                     selector.Items.Clear();
-                    selector.Items.Add(string.Empty);
+                    selector.Items.Add(UnboundEpcOption);
+                    if (hasOnlineBlankEpc || isBlankEpcSelected)
+                    {
+                        selector.Items.Add(BlankEpcOption);
+                    }
                     foreach (var epc in observedEpcs)
                     {
                         selector.Items.Add(epc);
@@ -502,10 +631,14 @@ namespace ImpinjR700
                         selector.Items.Add(selectedEpc);
                     }
 
-                    selector.SelectedItem = selector.Items
-                        .OfType<string>()
-                        .FirstOrDefault(item => string.Equals(item, selectedEpc, StringComparison.OrdinalIgnoreCase))
-                        ?? string.Empty;
+                    selector.SelectedItem = isBlankEpcSelected
+                        ? BlankEpcOption
+                        : string.IsNullOrWhiteSpace(selectedEpc)
+                            ? UnboundEpcOption
+                            : selector.Items
+                                .OfType<string>()
+                                .FirstOrDefault(item => string.Equals(item, selectedEpc, StringComparison.OrdinalIgnoreCase))
+                                ?? UnboundEpcOption;
                 }
                 finally
                 {
@@ -514,8 +647,28 @@ namespace ImpinjR700
             }
         }
 
+        private static string GetSelectedEpc(ComboBox selector)
+        {
+            var selectedItem = selector.SelectedItem as string;
+            return string.Equals(selectedItem, UnboundEpcOption, StringComparison.Ordinal) ||
+                   string.Equals(selectedItem, BlankEpcOption, StringComparison.Ordinal)
+                ? string.Empty
+                : selectedItem ?? string.Empty;
+        }
+
+        private static bool IsBlankEpcSelected(ComboBox selector) =>
+            string.Equals(selector.SelectedItem as string, BlankEpcOption, StringComparison.Ordinal);
+
+        private static string NormalizeEpc(string? epc) => epc?.Trim() ?? string.Empty;
+
         private ExperimentTagDefinition[] GetConfiguredTags() => _epcSelectors
-            .Select((selector, index) => new ExperimentTagDefinition($"F{index + 1}", selector.SelectedItem as string ?? string.Empty))
+            .Select((selector, index) => new ExperimentTagDefinition(
+                $"F{index + 1}",
+                GetSelectedEpc(selector),
+                IsBlankEpcSelected(selector)))
+            .ToArray();
+        private ExperimentTagDefinition[] GetBoundTags() => GetConfiguredTags()
+            .Where(tag => tag.IsBlankEpc || !string.IsNullOrWhiteSpace(tag.Epc))
             .ToArray();
         private void SetConfigurationEnabled(bool enabled)
         {
@@ -556,78 +709,5 @@ namespace ImpinjR700
             return true;
         }
         private void OnPropertyChanged(string propertyName) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
-
-    public sealed class GestureDiagramControl : Control
-    {
-        private int _gesture = -1;
-        public int Gesture
-        {
-            get => _gesture;
-            set { _gesture = value; Invalidate(); }
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            var bounds = ClientRectangle;
-            using var border = new Pen(Color.FromArgb(91, 155, 213), 2);
-            using var fill = new SolidBrush(Color.FromArgb(221, 235, 247));
-            using var textBrush = new SolidBrush(Color.FromArgb(31, 78, 121));
-            e.Graphics.DrawRectangle(border, 1, 1, Math.Max(0, bounds.Width - 2), Math.Max(0, bounds.Height - 2));
-            if (_gesture is < 0 or > 5)
-            {
-                e.Graphics.DrawString("手势示意", Font, textBrush, bounds, new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
-                return;
-            }
-
-            var palmWidth = Math.Min(100, Math.Max(50, bounds.Width / 3));
-            var palmHeight = Math.Min(88, Math.Max(42, bounds.Height / 3));
-            var palmX = bounds.Left + (bounds.Width - palmWidth) / 2;
-            var palmY = bounds.Top + bounds.Height / 2 - palmHeight / 5;
-            e.Graphics.FillRoundedRectangle(fill, new Rectangle(palmX, palmY, palmWidth, palmHeight), 14);
-            e.Graphics.DrawRoundedRectangle(border, new Rectangle(palmX, palmY, palmWidth, palmHeight), 14);
-            var raised = _gesture;
-            for (var finger = 0; finger < 5; finger++)
-            {
-                var fingerWidth = Math.Max(9, palmWidth / 7);
-                var fingerX = palmX + (finger + 1) * palmWidth / 6 - fingerWidth / 2;
-                var fingerHeight = finger < raised ? palmHeight : Math.Max(14, palmHeight / 4);
-                var fingerY = palmY - fingerHeight + 5;
-                var rectangle = new Rectangle(fingerX, fingerY, fingerWidth, fingerHeight);
-                e.Graphics.FillRoundedRectangle(fill, rectangle, fingerWidth / 2);
-                e.Graphics.DrawRoundedRectangle(border, rectangle, fingerWidth / 2);
-            }
-
-            e.Graphics.DrawString($"手势 {_gesture}", Font, textBrush, new Rectangle(bounds.Left, palmY + palmHeight + 4, bounds.Width, 24), new StringFormat { Alignment = StringAlignment.Center });
-        }
-    }
-
-    internal static class GestureDiagramGraphicsExtensions
-    {
-        public static void FillRoundedRectangle(this Graphics graphics, Brush brush, Rectangle rectangle, int radius)
-        {
-            using var path = CreateRoundedRectanglePath(rectangle, radius);
-            graphics.FillPath(brush, path);
-        }
-
-        public static void DrawRoundedRectangle(this Graphics graphics, Pen pen, Rectangle rectangle, int radius)
-        {
-            using var path = CreateRoundedRectanglePath(rectangle, radius);
-            graphics.DrawPath(pen, path);
-        }
-
-        private static System.Drawing.Drawing2D.GraphicsPath CreateRoundedRectanglePath(Rectangle rectangle, int radius)
-        {
-            var diameter = Math.Max(1, radius * 2);
-            var path = new System.Drawing.Drawing2D.GraphicsPath();
-            path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180, 90);
-            path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270, 90);
-            path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0, 90);
-            path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
     }
 }
